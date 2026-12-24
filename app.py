@@ -62,6 +62,12 @@ def init_db():
         c.execute("""CREATE TABLE IF NOT EXISTS relationship_notes(
             id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, author_id TEXT NOT NULL,
             author_name TEXT DEFAULT '', encrypted_body BLOB NOT NULL, created_at TEXT NOT NULL)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS gallery_photos(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            section TEXT NOT NULL,
+            file_id TEXT NOT NULL,
+            caption TEXT DEFAULT '',
+            created_at TEXT NOT NULL)""")
         c.execute("""CREATE TABLE IF NOT EXISTS processed_updates(
             update_id INTEGER PRIMARY KEY, processed_at TEXT NOT NULL)""")
         c.execute("""CREATE TABLE IF NOT EXISTS activity(
@@ -236,16 +242,24 @@ def main_keyboard(cid=None):
         ["📅 روز آشنایی", "⏳ ساعت تا تولدت"], ["💬 چت دوطرفه"],
     ]
     if str(cid) == OWNER_CHAT_ID:
-        rows += [["📊 وضعیت پارتنر"], ["📢 ارسال پیام بروزرسانی"]]
+        rows += [["➕ افزودن عکس به گالری"], ["📊 وضعیت پارتنر"], ["📢 ارسال پیام بروزرسانی"]]
     rows += [["🔙 بازگشت به منو"]]
     return {"keyboard": rows, "resize_keyboard": True}
 
 def photo_keyboard():
-    return {"keyboard": [
+    rows = [
         ["📸 عکس ۱", "📸 عکس ۲", "📸 عکس ۳"],
         ["📸 عکس ۴", "📸 عکس ۵", "📸 عکس ۶"],
-        ["📸 عکس ۷", "📸 عکس جدید"], ["🔙 بازگشت به منو"],
-    ], "resize_keyboard": True}
+        ["📸 عکس ۷", "📸 عکس جدید"],
+    ]
+    with db() as c:
+        added = c.execute(
+            "SELECT id FROM gallery_photos WHERE section='photos' ORDER BY id"
+        ).fetchall()
+    for (photo_id,) in added:
+        rows.append([f"📸 عکس اضافه {photo_id}"])
+    rows.append(["🔙 بازگشت به منو"])
+    return {"keyboard": rows, "resize_keyboard": True}
 
 def chat_keyboard():
     return {"keyboard": [
@@ -489,6 +503,60 @@ def handle_message(cid, text, filedata=None):
     text = (text or "").strip()
     user = user_access.setdefault(cid, {"photos": False, "mode": None})
 
+    # Owner-only photo upload flow: upload first, choose gallery, then caption.
+    if user.get("waiting_gallery_upload"):
+        if cid != OWNER_CHAT_ID:
+            user["waiting_gallery_upload"] = False
+            send_message(cid, "⛔ فقط صاحب ربات می‌تواند به گالری عکس اضافه کند.")
+            return
+        if text in ("لغو", "❌ لغو", "🔙 بازگشت به منو"):
+            user["waiting_gallery_upload"] = False
+            send_message(cid, "افزودن عکس لغو شد.", main_keyboard(cid))
+            return
+        if not filedata or filedata.get("type") != "photo":
+            send_message(cid, "📸 لطفاً عکس را به‌صورت Photo بفرست؛ برای لغو بنویس «لغو».")
+            return
+        user["waiting_gallery_upload"] = False
+        user["pending_gallery_photo"] = filedata["file_id"]
+        kb = {"inline_keyboard": [
+            [{"text": "🦌 آهوی من", "callback_data": "gallery_dest_deer"}],
+            [{"text": "📸 عکس‌ها", "callback_data": "gallery_dest_photos"}],
+            [{"text": "❌ لغو", "callback_data": "gallery_cancel"}],
+        ]}
+        send_message(cid, "❤️ عکس دریافت شد. در کدام بخش ذخیره‌اش کنم؟", kb)
+        return
+
+    if user.get("waiting_gallery_caption"):
+        if cid != OWNER_CHAT_ID:
+            user.pop("waiting_gallery_caption", None)
+            user.pop("pending_gallery_photo", None)
+            send_message(cid, "⛔ این امکان فقط برای صاحب ربات است.")
+            return
+        if text in ("لغو", "❌ لغو", "🔙 بازگشت به منو"):
+            user.pop("waiting_gallery_caption", None)
+            user.pop("pending_gallery_photo", None)
+            send_message(cid, "ذخیره عکس لغو شد.", main_keyboard(cid))
+            return
+        if not text:
+            send_message(cid, "✍️ یک کپشن برای عکس بنویس؛ یا «لغو» را بفرست.")
+            return
+        pending_id = user.pop("pending_gallery_photo", None)
+        section = user.pop("pending_gallery_section", None)
+        if not pending_id or section not in ("deer", "photos"):
+            user.pop("waiting_gallery_caption", None)
+            send_message(cid, "❌ اطلاعات عکس ناقص بود. دوباره از منو شروع کن.", main_keyboard(cid))
+            return
+        with db() as c:
+            cur = c.execute(
+                "INSERT INTO gallery_photos(section,file_id,caption,created_at) VALUES(?,?,?,?)",
+                (section, pending_id, text[:900], iran_now().isoformat())
+            )
+            photo_number = cur.lastrowid
+        user["waiting_gallery_caption"] = False
+        section_title = "آهوی من" if section == "deer" else "عکس‌ها"
+        send_message(cid, f"✅ عکس با موفقیت به بخش «{section_title}» اضافه شد. ❤️\nشماره عکس: {photo_number}", main_keyboard(cid))
+        return
+
     if not is_approved(cid):
         if text == "/start":
             remember_user(cid, register=True)
@@ -552,6 +620,16 @@ def handle_message(cid, text, filedata=None):
                      main_keyboard(cid))
         return
 
+    if text == "➕ افزودن عکس به گالری":
+        if cid != OWNER_CHAT_ID:
+            send_message(cid, "⛔ فقط صاحب ربات می‌تواند عکس اضافه کند.", main_keyboard(cid))
+            return
+        user["waiting_gallery_upload"] = True
+        user.pop("pending_gallery_photo", None)
+        user.pop("pending_gallery_section", None)
+        send_message(cid, "📸 عکس موردنظرت رو بفرست. بعدش می‌پرسم در کدام بخش ذخیره شود.\nبرای لغو بنویس «لغو».")
+        return
+
     if text == "📢 ارسال پیام بروزرسانی" and cid == OWNER_CHAT_ID:
         show_broadcast_picker(cid)
         return
@@ -560,6 +638,12 @@ def handle_message(cid, text, filedata=None):
         send_message(cid, "🦌 گالری آهوی من ❤️")
         for url, caption in DEER_GALLERY:
             send_photo(cid, url, caption, False)
+        with db() as c:
+            added = c.execute(
+                "SELECT file_id,caption FROM gallery_photos WHERE section='deer' ORDER BY id"
+            ).fetchall()
+        for file_id, caption in added:
+            send_photo(cid, "file_id:" + file_id, caption or "🦌 آهوی من ❤️", False)
         return
 
     if text == "💬 چت دوطرفه":
@@ -656,6 +740,27 @@ def handle_message(cid, text, filedata=None):
             send_message(cid, "🔐 برای ورود به گالری رمز مخصوص رو وارد کن ❤️", password_keyboard())
         return
 
+    if text.startswith("📸 عکس اضافه "):
+        if not user.get("photos"):
+            user["waiting_for_password"] = True
+            send_message(cid, "🔐 این قسمت خصوصی است. رمز مخصوص رو وارد کن ❤️", password_keyboard())
+            return
+        try:
+            photo_id = int(text.rsplit(" ", 1)[1])
+        except (ValueError, IndexError):
+            send_message(cid, "❌ شماره عکس معتبر نیست.", photo_keyboard())
+            return
+        with db() as c:
+            row = c.execute(
+                "SELECT file_id,caption FROM gallery_photos WHERE id=? AND section='photos'",
+                (photo_id,)
+            ).fetchone()
+        if row:
+            send_photo(cid, "file_id:" + row[0], row[1] or "❤️", False)
+        else:
+            send_message(cid, "❌ این عکس پیدا نشد.", photo_keyboard())
+        return
+
     if text in PHOTOS:
         if not user.get("photos"):
             user["waiting_for_password"] = True
@@ -695,7 +800,28 @@ def process_callback(cbq):
         answer_callback(callback_id, "دسترسی ندارید")
         return
 
-    if data.startswith("jview_"):
+    if data == "gallery_cancel":
+        user = user_access.setdefault(cid, {})
+        user.pop("pending_gallery_photo", None)
+        user.pop("pending_gallery_section", None)
+        user.pop("waiting_gallery_caption", None)
+        send_message(cid, "❌ افزودن عکس لغو شد.", main_keyboard(cid))
+
+    elif data in ("gallery_dest_deer", "gallery_dest_photos"):
+        if cid != OWNER_CHAT_ID:
+            answer_callback(callback_id, "فقط صاحب ربات دسترسی دارد")
+            return
+        user = user_access.setdefault(cid, {})
+        if not user.get("pending_gallery_photo"):
+            send_message(cid, "❌ عکس در انتظار ذخیره پیدا نشد. دوباره شروع کن.", main_keyboard(cid))
+        else:
+            section = "deer" if data.endswith("_deer") else "photos"
+            user["pending_gallery_section"] = section
+            user["waiting_gallery_caption"] = True
+            title = "آهوی من" if section == "deer" else "عکس‌ها"
+            send_message(cid, f"✍️ عکس برای بخش «{title}» انتخاب شد. حالا کپشن یا متن زیر عکس رو بفرست:")
+
+    elif data.startswith("jview_"):
         parts = data.split("_")
         if len(parts) == 3 and parts[1] in JOURNAL_TITLES and user_access.get(cid, {}).get("journal_unlocked") == parts[1]:
             show_note(cid, parts[1], parts[2])
